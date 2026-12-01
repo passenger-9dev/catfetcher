@@ -14,6 +14,7 @@ mod sidebar;
 mod torrent;
 mod torrentui;
 mod ui;
+mod vault;
 mod windows;
 
 use std::path::PathBuf;

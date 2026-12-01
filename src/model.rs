@@ -111,7 +111,14 @@ pub struct Task {
     pub description: String,
     pub referer: String,
     pub username: String,
+    /// Only until it is in the Keychain (see `vault`); elsewhere than macOS it stays here.
     pub password: String,
+    /// Names this download's entry in the Keychain.
+    #[serde(default)]
+    pub password_key: String,
+    /// The password was read from an older, plain-text list.
+    #[serde(skip)]
+    pub plain_before: bool,
     /// KB/s, 0 = unlimited.
     pub speed_limit: u64,
     pub created: i64,
@@ -172,6 +179,8 @@ impl Task {
             referer: String::new(),
             username: String::new(),
             password: String::new(),
+            password_key: String::new(),
+            plain_before: false,
             speed_limit: 0,
             created: chrono::Local::now().timestamp(),
             completed: None,
@@ -581,6 +590,7 @@ pub fn load_state() -> SavedState {
                 let keep = data_dir().join(format!("state-unreadable-{}.json", stamp));
                 let _ = std::fs::create_dir_all(data_dir());
                 let _ = std::fs::copy(&p, &keep);
+                keep_private(&keep);
                 SavedState {
                     load_problem: Some(format!("Your saved list couldn't be read ({}). A copy was kept as {}.", e, keep.display())),
                     ..SavedState::default()
@@ -596,16 +606,50 @@ pub fn parse_state(s: &str) -> Result<SavedState, String> {
     if st.settings.appearance.is_none() {
         st.settings.appearance = Some(st.settings.appearance());
     }
+    for t in st.tasks.iter_mut() {
+        t.plain_before = !t.password.is_empty();
+    }
     Ok(st)
+}
+
+/// What is written to disk. Passwords are left out, except ones an older version already
+/// wrote there that couldn't be moved to the Keychain yet.
+pub fn disk_json(state: &SavedState) -> Result<String, String> {
+    let hide = |t: &Task| !t.password.is_empty() && !t.plain_before;
+    if crate::vault::SUPPORTED && state.tasks.iter().any(hide) {
+        let mut copy = state.clone();
+        for t in copy.tasks.iter_mut().filter(|t| hide(t)) {
+            t.password.clear();
+        }
+        return serde_json::to_string_pretty(&copy).map_err(|e| e.to_string());
+    }
+    serde_json::to_string_pretty(state).map_err(|e| e.to_string())
+}
+
+/// Only this account can read the list: it holds links and, off macOS, passwords.
+fn keep_private(_p: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_p, std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// Writes the list atomically (temporary file, then rename). Returns an error text on failure.
 pub fn save_state(state: &SavedState) -> Result<(), String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let s = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let s = disk_json(state)?;
     let tmp = dir.join("state.json.tmp");
-    std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&tmp).and_then(|mut f| f.write_all(s.as_bytes())).map_err(|e| e.to_string())?;
+    }
+    keep_private(&tmp);
     std::fs::rename(&tmp, dir.join("state.json")).map_err(|e| e.to_string())
 }
 

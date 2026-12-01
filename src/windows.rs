@@ -162,7 +162,7 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut f.username).desired_width(330.0));
                         ui.end_row();
                         ui.label("Password:");
-                        ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(330.0));
+                        ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(330.0).hint_text(if f.saved_password { "Saved in the Keychain" } else { "" }));
                         ui.end_row();
                         ui.label("Checksum:");
                         ui.horizontal(|ui| {

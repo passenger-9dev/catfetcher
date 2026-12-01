@@ -81,6 +81,8 @@ pub struct TaskForm {
     pub referer: String,
     pub username: String,
     pub password: String,
+    /// Editing only: a password is already in the Keychain.
+    pub saved_password: bool,
     pub speed_limit: u64,
     pub hash_kind: HashKind,
     pub hash: String,
@@ -158,6 +160,7 @@ pub struct App {
     pub info_task: Option<u64>,
     pub grab: Option<crate::grab::GrabState>,
     awake: Option<std::process::Child>,
+    pub vault: crate::vault::Vault,
     pub fonts_ready: bool,
     pub logo: Option<egui::TextureHandle>,
 }
@@ -262,6 +265,7 @@ impl App {
             info_task: None,
             grab: None,
             awake: None,
+            vault: Default::default(),
             fonts_ready: false,
             logo: None,
         };
@@ -343,6 +347,8 @@ impl App {
         if let Some(msg) = app.st.load_problem.take() {
             app.toast = Some(crate::features::Toast::new(crate::features::ToastKind::Error, msg).sticky());
         }
+        // Passwords an older version kept as plain text.
+        app.secure_passwords(&[]);
         app
     }
 
@@ -405,6 +411,7 @@ impl App {
             referer: String::new(),
             username: String::new(),
             password: String::new(),
+            saved_password: false,
             speed_limit: 0,
             hash_kind: HashKind::None,
             hash: String::new(),
@@ -432,6 +439,7 @@ impl App {
             referer: t.referer.clone(),
             username: t.username.clone(),
             password: t.password.clone(),
+            saved_password: !t.password_key.is_empty(),
             speed_limit: t.speed_limit,
             hash_kind: t.hash_kind,
             hash: t.hash_expected.clone(),
@@ -542,6 +550,7 @@ impl App {
         };
         if let Some(id) = f.edit {
             let was_running = self.jobs.contains_key(&id);
+            let mut old_keys = Vec::new();
             if was_running && self.task(id).map(|t| t.url != links[0]).unwrap_or(false) {
                 f.error = "Stop this download before changing its link.".into();
                 self.form = Some(f);
@@ -568,6 +577,14 @@ impl App {
                 t.description = f.description.clone();
                 t.referer = f.referer.clone();
                 t.username = f.username.clone();
+                // An empty field keeps the saved password, unless the user name is gone too.
+                let forget = f.username.is_empty() && f.password.is_empty();
+                if !t.password_key.is_empty() && (forget || !f.password.is_empty() && f.password != t.password) {
+                    old_keys.push(t.password_key.clone());
+                }
+                if forget {
+                    t.password_key.clear();
+                }
                 t.password = f.password.clone();
                 t.speed_limit = f.speed_limit;
                 t.hash_kind = f.hash_kind;
@@ -581,6 +598,7 @@ impl App {
                 j.limiter.set_rate(f.speed_limit * 1024);
             }
             self.mark_dirty();
+            self.secure_passwords(&old_keys);
             return true;
         }
         let batch = links.len() > 1;
@@ -636,6 +654,7 @@ impl App {
             self.view = crate::features::View::List;
         }
         self.mark_dirty();
+        self.secure_passwords(&[]);
         true
     }
 
@@ -722,7 +741,9 @@ impl App {
             }
             self.log_msg(id, format!("task deleted: {}", t.display_name()));
         }
+        let keys: Vec<String> = self.task(id).map(|t| t.password_key.clone()).filter(|k| !k.is_empty()).into_iter().collect();
         self.st.tasks.retain(|t| t.id != id);
+        self.secure_passwords(&keys);
         self.meters.remove(&id);
         if self.selected == Some(id) {
             self.selected = None;
@@ -1207,6 +1228,19 @@ impl App {
     }
 
     fn launch(&mut self, id: u64) {
+        let password = match self.password_for(id) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log_msg(id, format!("error: {}", e));
+                if let Some(t) = self.task_mut(id) {
+                    t.status = Status::Failed;
+                    t.error = e;
+                    t.retry_at = None;
+                }
+                self.mark_dirty();
+                return;
+            }
+        };
         let s = &self.st.settings;
         let Some(t) = self.st.tasks.iter().find(|t| t.id == id) else { return };
         let mut folder = t.folder.clone();
@@ -1240,7 +1274,7 @@ impl App {
             ranges: t.ranges,
             referer: t.referer.clone(),
             username: t.username.clone(),
-            password: t.password.clone(),
+            password,
             user_agent: USER_AGENTS[s.user_agent.min(USER_AGENTS.len() - 1)].1.to_string(),
             proxy,
             hash_kind: t.hash_kind,
@@ -1344,6 +1378,9 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        // Undo ends here, so its passwords go too.
+        let keys = self.undo_keys();
+        self.secure_passwords(&keys);
         if let Some(mut c) = self.awake.take() {
             let _ = c.kill();
             let _ = c.wait();

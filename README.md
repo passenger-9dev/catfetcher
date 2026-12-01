@@ -104,7 +104,9 @@ On Linux, egui needs the usual X11/Wayland development libraries for your distri
 
 Your download list, settings, tags and activity history are stored locally in the app's data folder (`CatFetcher` under your system's application data directory). Nothing is sent anywhere except for the downloads and torrents you start.
 
-Note: passwords entered for protected downloads are saved in the local list without encryption.
+On macOS, passwords entered for protected downloads are kept in your Keychain; ones saved by an older version are moved there the first time you open this one. After an update macOS may ask you to allow access again. If access is refused, a new password is only kept until you quit. On Linux, passwords are still saved in the local list without encryption (readable only by your account).
+
+A user name and password written inside a link or a proxy address are saved as part of it, without encryption.
 
 ### Torrents and privacy
 

@@ -140,8 +140,14 @@ impl App {
         }
     }
 
+    pub fn undo_keys(&self) -> Vec<String> {
+        self.undo_buf.iter().flatten().map(|(_, t)| t.password_key.clone()).filter(|k| !k.is_empty()).collect()
+    }
+
     pub fn expire_undo_now(&mut self) {
+        let keys = self.undo_keys();
         if let Some(kept) = self.undo_buf.take() {
+            self.secure_passwords(&keys);
             for (_, t) in kept {
                 if !t.is_done() && t.torrent.is_none() {
                     let _ = std::fs::remove_file(expand_home(&t.folder).join(format!("{}.sfpart", t.display_name())));
