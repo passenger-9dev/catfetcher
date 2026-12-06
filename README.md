@@ -12,6 +12,11 @@
   <img src="docs/screenshots/main.png" width="720" alt="CatFetcher main window">
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/demo-paste.gif" width="49%" alt="Pasting three links and downloading them">
+  <img src="docs/screenshots/demo-grab-links.gif" width="49%" alt="Grab Links collecting files from a web page">
+</p>
+
 ## Features
 
 **Downloading**
