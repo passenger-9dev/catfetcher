@@ -28,7 +28,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <dict>
   <key>CFBundleName</key><string>CatFetcher</string>
   <key>CFBundleDisplayName</key><string>CatFetcher</string>
-  <key>CFBundleIdentifier</key><string>io.github.fjflima75.catfetcher</string>
+  <key>CFBundleIdentifier</key><string>io.github.passenger-9dev.catfetcher</string>
   <key>CFBundleExecutable</key><string>catfetcher</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -37,7 +37,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>© 2026 fjflima75 · MIT License</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 passenger-9dev · MIT License</string>
 </dict>
 </plist>
 EOF

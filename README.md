@@ -67,7 +67,7 @@
 
 ### Download (macOS 11+, Apple Silicon and Intel)
 
-Get `CatFetcher-<version>-macOS-universal.dmg` (or `.zip`) from the [latest release](https://github.com/fjflima75/catfetcher/releases/latest) and drag **CatFetcher** to Applications.
+Get `CatFetcher-<version>-macOS-universal.dmg` (or `.zip`) from the [latest release](https://github.com/passenger-9dev/catfetcher/releases/latest) and drag **CatFetcher** to Applications.
 
 The app is not notarized by Apple yet, so the first time macOS will block it. Either right-click the app → **Open** → **Open**, or run:
 
@@ -80,7 +80,7 @@ xattr -dr com.apple.quarantine /Applications/CatFetcher.app
 You need a recent Rust toolchain ([rustup.rs](https://rustup.rs)).
 
 ```sh
-git clone https://github.com/fjflima75/catfetcher.git
+git clone https://github.com/passenger-9dev/catfetcher.git
 cd catfetcher
 cargo build --release
 ./target/release/catfetcher
@@ -144,7 +144,7 @@ cargo clippy
 
 ## Credits
 
-Built by [@fjflima75](https://github.com/fjflima75) together with Claude (Anthropic).
+Built by [@passenger-9dev](https://github.com/passenger-9dev) together with Claude (Anthropic).
 
 ## License
 
