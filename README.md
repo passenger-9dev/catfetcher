@@ -135,6 +135,13 @@ cargo clippy
 - The smart speed schedule doesn't watch which other apps are running
 - Not notarized by Apple yet (see Install)
 
+## Disclaimer
+
+- **Lawful use & copyright:** CatFetcher is a general-purpose download manager and BitTorrent client intended strictly for lawful use (such as open-source software, public-domain media, or files you have the right to download and share). Users are solely responsible for complying with applicable copyright laws, website terms of service, and local regulations.
+- **Third-party links & downloaded files:** CatFetcher does not host, index, verify, or endorse any external files or links. Always verify checksums and trust the source before running or extracting downloaded archives or executables.
+- **BitTorrent privacy & network exposure:** As noted above, BitTorrent peers can see your IP address, HTTP proxy settings do not apply to BitTorrent traffic, and seeding, DHT, and local peer discovery are enabled by default unless changed in Preferences.
+- **Unsigned binaries & no warranty:** Prebuilt macOS releases are not notarized by Apple. This software is provided *"as is"*, without warranty of any kind, express or implied; the author is not liable for data loss, corrupted downloads, or any damages arising from use of the software.
+
 ## Credits
 
 Built by [@fjflima75](https://github.com/fjflima75) together with Claude (Anthropic).
