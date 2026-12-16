@@ -258,6 +258,8 @@ pub struct Live {
     /// Sent to peers in this run.
     pub uploaded: u64,
     pub file_done: Vec<u64>,
+    /// Per-torrent download limit currently applied to librqbit (0 = unlimited).
+    pub down_limit: u64,
 }
 
 #[derive(Clone)]
@@ -281,16 +283,38 @@ pub struct Spec {
 
 pub fn spawn(spec: Spec, hub: Arc<Hub>, log: LogSender) -> Arc<Job> {
     let job = Job::new(0, 0, true, Vec::new(), String::new(), "Connecting");
+    job.limiter.set_rate(spec.down_limit);
     let j = job.clone();
     std::thread::spawn(move || {
         let id = spec.id;
+        let fallback_out = spec.out_folder.clone();
+        let fallback_saved = spec.saved.clone();
         let res = hub.rt.block_on(drive(spec, &hub, &j, &log));
         let out = res.unwrap_or_else(|(msg, retry)| {
             let _ = log.send((id, format!("error: {}", msg)));
             Outcome::Failed { msg, retry }
         });
         j.active_threads.store(0, Ordering::Relaxed);
-        *j.outcome.lock().unwrap() = Some(out);
+        let delete = {
+            let mut outcome = j.outcome.lock().unwrap();
+            *outcome = Some(out);
+            j.delete_files.load(Ordering::Acquire)
+        };
+        if delete {
+            let live = j.torrent.lock().unwrap().clone();
+            let target = match (live.out_folder, live.meta) {
+                (Some(dir), Some(meta)) => Some((dir, meta)),
+                _ => fallback_out.and_then(|dir| {
+                    let bytes = fallback_saved.as_ref().and_then(|p| std::fs::read(p).ok())?;
+                    let meta = parse(&bytes).ok()?;
+                    Some((dir, meta))
+                }),
+            };
+            if let Some((dir, meta)) = target {
+                let names: Vec<String> = meta.files.iter().map(|f| f.path.clone()).collect();
+                remove_files(&dir, meta.multi, &names);
+            }
+        }
     });
     job
 }
@@ -345,7 +369,7 @@ async fn drive(spec: Spec, hub: &Hub, job: &Arc<Job>, log: &LogSender) -> DriveR
         save_torrent(&keep, &bytes).map_err(|e| (format!("couldn't keep the torrent's details: {}", e), false))?;
     }
     let out = spec.out_folder.clone().unwrap_or_else(|| choose_out_folder(&spec.folder, &meta));
-    let wanted: Option<Vec<usize>> = spec
+    let mut wanted: Option<Vec<usize>> = spec
         .wanted
         .clone()
         .map(|w| w.into_iter().filter(|i| *i < meta.files.len()).collect::<Vec<_>>())
@@ -381,47 +405,70 @@ async fn drive(spec: Spec, hub: &Hub, job: &Arc<Job>, log: &LogSender) -> DriveR
         let here: u64 = meta.files.iter().enumerate().filter(|(i, _)| is_wanted(*i)).map(|(_, f)| have(f)).sum();
         crate::extras::check_space(&out, size.saturating_sub(here)).map_err(|e| (e, false))?;
     }
-    *job.phase.lock().unwrap() = "Checking files".into();
-    let started = Instant::now();
-    let (tid, handle) = loop {
-        let opts = AddTorrentOptions {
-            // Safe: `out` was chosen so it can only hold this torrent's own files.
-            overwrite: true,
-            output_folder: Some(out.to_string_lossy().into_owned()),
-            only_files: wanted.clone(),
-            ratelimits: LimitsConfig { upload_bps: None, download_bps: bps(spec.down_limit) },
-            initial_peers: Some(peers.clone()),
-            trackers: Some(trackers.clone()),
-            ..Default::default()
-        };
-        match session.add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(opts)).await {
-            Ok(AddTorrentResponse::Added(tid, h)) => break (tid, h),
-            Ok(_) if started.elapsed() < Duration::from_secs(6) => tokio::time::sleep(Duration::from_millis(300)).await,
-            Ok(_) => return Err(("this torrent is already in your list".into(), false)),
-            Err(e) => return Err((format!("{:#}", e), true)),
-        }
-        if job.stop.load(Ordering::Relaxed) {
+    let mut base_uploaded = 0u64;
+    let mut base_fetched = 0u64;
+    loop {
+        if job.stop.load(Ordering::Acquire) {
             return Ok(Outcome::Stopped);
         }
-    };
-    let result = follow(&spec, &session, &handle, job, log).await;
-    if let Err(e) = session.delete(librqbit::api::TorrentIdOrHash::Id(tid), false).await {
-        let _ = log.send((id, format!("leaving the swarm: {:#}", e)));
-    }
-    match result? {
-        true => Ok(Outcome::Done { path: done_path, hash: String::new() }),
-        false => Ok(Outcome::Stopped),
+        let applied_limit = job.limiter.rate();
+        *job.phase.lock().unwrap() = "Checking files".into();
+        let started = Instant::now();
+        let (tid, handle) = loop {
+            let opts = AddTorrentOptions {
+                // Safe: `out` was chosen so it can only hold this torrent's own files.
+                overwrite: true,
+                output_folder: Some(out.to_string_lossy().into_owned()),
+                only_files: wanted.clone(),
+                ratelimits: LimitsConfig { upload_bps: None, download_bps: bps(applied_limit) },
+                initial_peers: Some(peers.clone()),
+                trackers: Some(trackers.clone()),
+                ..Default::default()
+            };
+            match session.add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(opts)).await {
+                Ok(AddTorrentResponse::Added(tid, h)) => break (tid, h),
+                Ok(_) if started.elapsed() < Duration::from_secs(6) => tokio::time::sleep(Duration::from_millis(300)).await,
+                Ok(_) => return Err(("this torrent is already in your list".into(), false)),
+                Err(e) => return Err((format!("{:#}", e), true)),
+            }
+            if job.stop.load(Ordering::Acquire) {
+                return Ok(Outcome::Stopped);
+            }
+        };
+        job.torrent.lock().unwrap().down_limit = applied_limit;
+        let result = follow(&spec, &session, &handle, job, log, applied_limit, &mut base_uploaded, &mut base_fetched, &mut wanted, meta.files.len()).await;
+        if let Err(e) = session.delete(librqbit::api::TorrentIdOrHash::Id(tid), false).await {
+            let _ = log.send((id, format!("leaving the swarm: {:#}", e)));
+        }
+        match result? {
+            Follow::Done => return Ok(Outcome::Done { path: done_path, hash: String::new() }),
+            Follow::Stopped => return Ok(Outcome::Stopped),
+            Follow::Reload => {}
+        }
     }
 }
 
-/// Watch a running torrent. Ok(true) = finished (and done seeding), Ok(false) = stopped.
+enum Follow {
+    Done,
+    Stopped,
+    /// Re-add the torrent to the session so an updated per-torrent download limit takes effect.
+    Reload,
+}
+
+/// Watch a running torrent until it finishes, is stopped, or needs a reload for a new limit.
+#[allow(clippy::too_many_arguments)]
 async fn follow(
     spec: &Spec,
     session: &Arc<Session>,
     handle: &Arc<librqbit::ManagedTorrent>,
     job: &Arc<Job>,
     log: &LogSender,
-) -> Result<bool, (String, bool)> {
+    mut applied_limit: u64,
+    base_uploaded: &mut u64,
+    base_fetched: &mut u64,
+    wanted: &mut Option<Vec<usize>>,
+    file_count: usize,
+) -> Result<Follow, (String, bool)> {
     loop {
         let st = handle.stats();
         match st.state {
@@ -432,28 +479,30 @@ async fn follow(
                 job.downloaded.store(st.progress_bytes, Ordering::Relaxed);
                 {
                     let mut l = job.torrent.lock().unwrap();
-                    l.uploaded = st.uploaded_bytes;
+                    l.uploaded = *base_uploaded + st.uploaded_bytes;
                     l.file_done = st.file_progress.clone();
                     if let Some(live) = &st.live {
                         l.peers = live.snapshot.peer_stats.live as usize;
                         l.down_bps = live.download_speed.as_bytes();
                         l.up_bps = live.upload_speed.as_bytes();
-                        l.fetched = live.snapshot.fetched_bytes;
+                        l.fetched = *base_fetched + live.snapshot.fetched_bytes;
                     }
                     job.active_threads.store(l.peers, Ordering::Relaxed);
                 }
                 // The person changed which files to fetch.
                 let change = job.want.lock().unwrap().take();
                 if let Some(w) = change {
-                    let set = w.into_iter().collect();
+                    let set = w.iter().copied().collect();
                     if let Err(e) = session.update_only_files(handle, &set).await {
                         let _ = log.send((spec.id, format!("couldn't change the files: {:#}", e)));
+                    } else {
+                        *wanted = (!w.is_empty() && w.len() < file_count).then_some(w);
                     }
                 } else if st.finished {
-                    let sent = spec.uploaded_before + st.uploaded_bytes;
+                    let sent = spec.uploaded_before + *base_uploaded + st.uploaded_bytes;
                     let enough = spec.seed_ratio > 0.0 && size > 0 && sent as f64 >= spec.seed_ratio as f64 * size as f64;
                     if !spec.seed || enough {
-                        return Ok(true);
+                        return Ok(Follow::Done);
                     }
                     if !job.seeding.swap(true, Ordering::Relaxed) {
                         *job.phase.lock().unwrap() = "Seeding".into();
@@ -466,8 +515,21 @@ async fn follow(
             }
             _ => {}
         }
-        if job.stop.load(Ordering::Relaxed) {
-            return Ok(false);
+        if job.stop.load(Ordering::Acquire) {
+            return Ok(Follow::Stopped);
+        }
+        let want_limit = job.limiter.rate();
+        if bps(want_limit) != bps(applied_limit) {
+            if st.finished {
+                applied_limit = want_limit;
+                job.torrent.lock().unwrap().down_limit = want_limit;
+            } else {
+                *base_uploaded += st.uploaded_bytes;
+                if let Some(live) = &st.live {
+                    *base_fetched += live.snapshot.fetched_bytes;
+                }
+                return Ok(Follow::Reload);
+            }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

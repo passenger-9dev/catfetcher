@@ -74,10 +74,12 @@ pub struct Job {
     pub outcome: Mutex<Option<Outcome>>,
     pub limiter: Limiter,
     pub phase: Mutex<String>,
-    /// Torrents only: what the swarm reports, whether it's now sharing, and a new file choice.
+    /// Torrents only: what the swarm reports, whether it's now sharing, a new file choice,
+    /// and whether to remove its files once it leaves the swarm.
     pub torrent: Mutex<crate::torrent::Live>,
     pub seeding: AtomicBool,
     pub want: Mutex<Option<Vec<usize>>>,
+    pub delete_files: AtomicBool,
 }
 
 impl Job {
@@ -96,6 +98,7 @@ impl Job {
             torrent: Mutex::new(Default::default()),
             seeding: AtomicBool::new(false),
             want: Mutex::new(None),
+            delete_files: AtomicBool::new(false),
         })
     }
 }

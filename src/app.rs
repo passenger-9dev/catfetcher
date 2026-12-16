@@ -720,12 +720,22 @@ impl App {
     }
 
     pub fn delete_task(&mut self, id: u64, with_files: bool) {
+        let is_torrent = self.task(id).and_then(|t| t.torrent.as_ref()).is_some();
+        let mut deferred_files = false;
         if let Some(j) = self.jobs.remove(&id) {
-            j.stop.store(true, Ordering::Relaxed);
+            if with_files && is_torrent {
+                let outcome = j.outcome.lock().unwrap();
+                if outcome.is_none() {
+                    // Wait for the torrent driver to leave the swarm before removing files.
+                    j.delete_files.store(true, Ordering::Release);
+                    deferred_files = true;
+                }
+            }
+            j.stop.store(true, Ordering::Release);
         }
         if let Some(t) = self.task(id).cloned() {
             if let Some(info) = &t.torrent {
-                if with_files && !info.out_folder.is_empty() {
+                if with_files && !deferred_files && !info.out_folder.is_empty() {
                     let names: Vec<String> = info.files.iter().map(|f| f.path.clone()).collect();
                     crate::torrent::remove_files(&expand_home(&info.out_folder), info.multi, &names);
                 }
@@ -1427,10 +1437,14 @@ pub fn extract_links(text: &str) -> Vec<String> {
         let lower = word.to_ascii_lowercase();
         // A magnet link runs to the end of its word: the web addresses inside it are its trackers.
         let magnet_at = lower.find("magnet:?").unwrap_or(word.len());
-        for m in word[magnet_at..].match_indices("magnet:?").map(|x| x.0) {
+        for m in lower[magnet_at..].match_indices("magnet:?").map(|x| x.0) {
             let rest = &word[magnet_at + m..];
-            let end = rest[8..].find("magnet:?").map(|e| e + 8).unwrap_or(rest.len());
-            let w = rest[..end].trim_end_matches([',', ';', ')', ']', '.']);
+            let rest_lower = &lower[magnet_at + m..];
+            let end = rest_lower[8..].find("magnet:?").map(|e| e + 8).unwrap_or(rest.len());
+            let mut w = rest[..end].trim_end_matches([',', ';', ')', '.']);
+            while w.ends_with(']') && w.matches('[').count() < w.matches(']').count() {
+                w = w[..w.len() - 1].trim_end_matches([',', ';', ')', '.']);
+            }
             if w.len() > 20 && !out.iter().any(|x| x == w) {
                 out.push(w.to_string());
             }
@@ -1486,6 +1500,18 @@ mod link_tests {
             extract_links(t),
             vec!["https://a.com/x.zip", "http://b.org/y.mp4", "https://c.net/z.pdf", "https://d.io/1.dmg", "https://e.io/2.dmg"]
         );
+    }
+
+    #[test]
+    fn finds_uppercase_and_concatenated_magnets() {
+        let upper = "MAGNET:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&dn=Album";
+        let mixed = "MaGnEt:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Track[1-3]";
+        assert_eq!(extract_links(&format!("grab {upper},")), vec![upper]);
+        assert_eq!(extract_links(mixed), vec![mixed]);
+        assert_eq!(extract_links(&format!("{upper}{mixed}")), vec![upper, mixed]);
+        assert_eq!(extract_links(&format!("https://a.com/f.zip{upper}")), vec![upper, "https://a.com/f.zip"]);
+        // Pattern expansion leaves uppercase/mixed-case magnet links untouched.
+        assert_eq!(crate::extras::expand_pattern(mixed).unwrap(), vec![mixed]);
     }
 }
 
@@ -1625,8 +1651,122 @@ mod torrent_flow {
         assert_eq!(app.st.settings.files_finished_ever, 1);
 
         app.delete_task(id, true);
-        assert!(app.st.tasks.is_empty() && !root.join("dl").join("Album").exists());
+        assert!(app.st.tasks.is_empty());
+        bt::wait("files deleted after leaving swarm", || (!root.join("dl").join("Album").exists()).then_some(()));
         sjob.stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Deleting a torrent while it is actively downloading defers file removal until after it leaves the swarm.
+    #[test]
+    fn deleting_running_torrent_removes_files_cleanly_after_stop() {
+        let root = bt::temp("app-del-running");
+        let src = root.join("seed").join("BigPack");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("data.bin"), bt::data(1_800_000, 11)).unwrap();
+        let seeder = bt::local_hub();
+        let bytes = bt::make_torrent(&seeder, &src);
+        let meta = torrent::parse(&bytes).unwrap();
+        let kept = root.join("s.torrent");
+        std::fs::write(&kept, &bytes).unwrap();
+        let mut s = bt::spec(1, &meta.magnet(), kept, &root);
+        s.out_folder = Some(src);
+        s.seed = true;
+        s.seed_only = true;
+        let sjob = torrent::spawn(s, seeder.clone(), channel().0);
+        bt::wait("seeder ready", || sjob.seeding.load(Ordering::Relaxed).then_some(()));
+
+        let mut app = App::new(Some(PathBuf::from("/nonexistent/never-written.png")));
+        app.st.tasks.clear();
+        app.hub = Some(bt::local_hub());
+        let link = format!("{}&x.pe={}", meta.magnet(), seeder.addr().unwrap());
+        let mut f = app.blank_form(link);
+        f.folder = root.join("dl").display().to_string();
+        // Throttle so the torrent stays mid-download when deleted.
+        f.speed_limit = 64;
+        assert!(app.apply_form(f));
+        let id = app.st.tasks[0].id;
+        app.launch(id);
+        let job = app.jobs[&id].clone();
+        bt::wait("mid-download with file on disk", || {
+            app.sync_jobs();
+            let dir = root.join("dl").join("BigPack");
+            (job.downloaded.load(Ordering::Relaxed) > 0 && dir.join("data.bin").exists()).then_some(())
+        });
+
+        app.delete_task(id, true);
+        assert!(app.st.tasks.is_empty() && app.jobs.is_empty());
+        assert!(job.delete_files.load(Ordering::Acquire));
+        // Wait for the torrent driver to leave the swarm and finish removing the files.
+        bt::wait("driver stops", || job.outcome.lock().unwrap().is_some().then_some(()));
+        bt::wait("files deleted after leaving swarm", || (!root.join("dl").join("BigPack").exists()).then_some(()));
+
+        sjob.stop.store(true, Ordering::Relaxed);
+        bt::wait("seeder stop", || sjob.outcome.lock().unwrap().is_some().then_some(()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Editing a running torrent's speed limit via apply_form updates the live torrent rate limit.
+    #[test]
+    fn editing_running_torrent_speed_limit_takes_effect_live() {
+        let root = bt::temp("app-live-limit");
+        let src = root.join("seed").join("ThrottlePack");
+        std::fs::create_dir_all(&src).unwrap();
+        let payload = bt::data(1_500_000, 17);
+        std::fs::write(src.join("big.bin"), &payload).unwrap();
+        let seeder = bt::local_hub();
+        let bytes = bt::make_torrent(&seeder, &src);
+        let meta = torrent::parse(&bytes).unwrap();
+        let kept = root.join("s.torrent");
+        std::fs::write(&kept, &bytes).unwrap();
+        let mut s = bt::spec(1, &meta.magnet(), kept, &root);
+        s.out_folder = Some(src);
+        s.seed = true;
+        s.seed_only = true;
+        let sjob = torrent::spawn(s, seeder.clone(), channel().0);
+        bt::wait("seeder ready", || sjob.seeding.load(Ordering::Relaxed).then_some(()));
+
+        let mut app = App::new(Some(PathBuf::from("/nonexistent/never-written.png")));
+        app.st.tasks.clear();
+        app.st.settings.bt_seed = false;
+        app.st.settings.sound_each = false;
+        app.hub = Some(bt::local_hub());
+        let link = format!("{}&x.pe={}", meta.magnet(), seeder.addr().unwrap());
+        let mut f = app.blank_form(link);
+        f.folder = root.join("dl").display().to_string();
+        // Start tightly throttled (32 KB/s would take ~46s for 1.5 MB).
+        f.speed_limit = 32;
+        assert!(app.apply_form(f));
+        let id = app.st.tasks[0].id;
+        app.launch(id);
+        let job = app.jobs[&id].clone();
+        assert_eq!(job.limiter.rate(), 32 * 1024);
+        bt::wait("started under initial limit", || {
+            app.sync_jobs();
+            (job.torrent.lock().unwrap().down_limit == 32 * 1024 && job.downloaded.load(Ordering::Relaxed) > 0).then_some(())
+        });
+
+        // Lift the per-torrent limit while running; the driver reloads with unlimited rate.
+        let mut edit = app.form_for_task(id).unwrap();
+        edit.speed_limit = 0;
+        assert!(app.apply_form(edit));
+        assert_eq!(job.limiter.rate(), 0);
+        bt::wait("live limit applied", || {
+            app.sync_jobs();
+            (job.torrent.lock().unwrap().down_limit == 0).then_some(())
+        });
+        let after_lift = Instant::now();
+        bt::wait("finishes promptly once unlimited", || {
+            app.sync_jobs();
+            let t = app.task(id).unwrap();
+            assert!(t.status != Status::Failed, "{}", t.error);
+            (t.status == Status::Finished).then_some(())
+        });
+        assert!(after_lift.elapsed() < Duration::from_secs(15), "limit lift took {:?}", after_lift.elapsed());
+        assert!(std::fs::read(root.join("dl").join("ThrottlePack").join("big.bin")).unwrap() == payload);
+
+        sjob.stop.store(true, Ordering::Relaxed);
+        bt::wait("seeder stop", || sjob.outcome.lock().unwrap().is_some().then_some(()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
