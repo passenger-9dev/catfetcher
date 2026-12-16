@@ -37,7 +37,7 @@ fn pattern_values(inside: &str) -> Option<Vec<String>> {
 
 /// "…/img[01-03].jpg" becomes three links. Err when it would make too many.
 pub fn expand_pattern(link: &str) -> Result<Vec<String>, String> {
-    if torrent::is_source(link) && link.starts_with("magnet:") {
+    if torrent::is_source(link) && link.trim().to_ascii_lowercase().starts_with("magnet:") {
         return Ok(vec![link.to_string()]);
     }
     let mut out = vec![String::new()];
@@ -103,33 +103,80 @@ pub fn is_zip(path: &Path) -> bool {
     path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false)
 }
 
+/// Case-folded relative path for matching entries on case-insensitive filesystems (APFS, NTFS).
+fn fold_path(p: &Path) -> PathBuf {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// True when a symlink target is absolute, malformed, or walks above the extraction folder.
+fn symlink_target_escapes(link: &Path, target: &str) -> bool {
+    if target.is_empty() || target.contains('\0') || target.contains('\\') || target.starts_with('/') {
+        return true;
+    }
+    let mut depth = link.parent().map(|d| d.components().count()).unwrap_or(0);
+    for c in Path::new(target).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Component::Normal(_) => depth += 1,
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
 /// Look through the zip before touching the disk: nothing may land outside its own folder,
 /// not even through a link inside it. Returns the unpacked size.
 pub fn inspect_zip(path: &Path) -> Result<u64, String> {
+    use std::io::Read;
+    const MAX_LINK_TARGET: usize = 4096;
+
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut z = zip::ZipArchive::new(f).map_err(|e| format!("this isn't a readable zip: {}", e))?;
     let mut size = 0u64;
-    let mut names: Vec<PathBuf> = Vec::new();
+    let mut entries: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     let mut links: HashSet<PathBuf> = HashSet::new();
     for i in 0..z.len() {
-        let e = z.by_index_raw(i).map_err(|e| e.to_string())?;
-        if e.encrypted() {
-            return Err("this zip needs a password".into());
+        let (p, folded, is_symlink, entry_size) = {
+            let e = z.by_index_raw(i).map_err(|e| e.to_string())?;
+            if e.encrypted() {
+                return Err("this zip needs a password".into());
+            }
+            let name = e.name().map_err(|e| e.to_string())?.replace('\\', "/");
+            let raw = PathBuf::from(&name);
+            if name.contains('\0') || raw.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+                return Err(format!("it holds an unsafe path ({})", name));
+            }
+            let p: PathBuf = raw.components().filter(|c| matches!(c, Component::Normal(_))).collect();
+            let folded = fold_path(&p);
+            (p, folded, e.is_symlink(), e.size())
+        };
+        if is_symlink {
+            let mut e = z.by_index(i).map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            e.by_ref().take((MAX_LINK_TARGET + 1) as u64).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            let target = (buf.len() <= MAX_LINK_TARGET).then(|| std::str::from_utf8(&buf).ok()).flatten();
+            if target.map(|t| symlink_target_escapes(&p, t)).unwrap_or(true) {
+                return Err(format!("it holds an unsafe link ({})", p.display()));
+            }
+            links.insert(folded.clone());
         }
-        let name = e.name().map_err(|e| e.to_string())?.replace('\\', "/");
-        let p = PathBuf::from(&name);
-        if name.contains('\0') || p.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
-            return Err(format!("it holds an unsafe path ({})", name));
-        }
-        let p: PathBuf = p.components().filter(|c| matches!(c, Component::Normal(_))).collect();
-        if e.is_symlink() {
-            links.insert(p.clone());
-        }
-        size = size.saturating_add(e.size());
-        names.push(p);
+        size = size.saturating_add(entry_size);
+        entries.push((p, folded, is_symlink));
     }
-    for n in &names {
-        if n.ancestors().skip(1).any(|a| links.contains(a)) {
+    for (n, folded, is_symlink) in &entries {
+        let collides = !*is_symlink && links.contains(folded);
+        if collides || folded.ancestors().skip(1).any(|a| links.contains(a)) {
             return Err(format!("it holds an unsafe link ({})", n.display()));
         }
     }
@@ -574,6 +621,28 @@ mod tests {
         assert!(extract_zip(&evil).is_err());
         make_zip(&evil, &[("out/x.txt", "x")], Some(("out", "/tmp")));
         assert!(extract_zip(&evil).unwrap_err().contains("unsafe link"));
+        // Mixed-case symlink traversal (case-insensitive APFS bypass) is refused even for relative targets.
+        make_zip(&evil, &[("out/payload.txt", "x")], Some(("Out", "/tmp")));
+        assert!(extract_zip(&evil).unwrap_err().contains("unsafe link"));
+        make_zip(&evil, &[("out/payload.txt", "x")], Some(("Out", "sub")));
+        assert!(extract_zip(&evil).unwrap_err().contains("unsafe link"));
+        // Mixed-case file colliding with a symlink path is refused.
+        make_zip(&evil, &[("link", "x")], Some(("Link", "a.txt")));
+        assert!(extract_zip(&evil).unwrap_err().contains("unsafe link"));
+        // Standalone symlinks pointing outside the extraction folder are refused.
+        make_zip(&evil, &[], Some(("escape", "../outside")));
+        assert!(extract_zip(&evil).unwrap_err().contains("unsafe link"));
+        make_zip(&evil, &[], Some(("abs", "/etc/passwd")));
+        assert!(extract_zip(&evil).unwrap_err().contains("unsafe link"));
+        // Internal relative symlinks (such as inside macOS .app frameworks) remain allowed.
+        let bundle = d.join("app.zip");
+        make_zip(
+            &bundle,
+            &[("App.app/Frameworks/F.framework/Versions/A/F", "bin")],
+            Some(("App.app/Frameworks/F.framework/Versions/Current", "A")),
+        );
+        assert!(inspect_zip(&bundle).is_ok());
+        let _ = std::fs::remove_file(&bundle);
         std::fs::write(&evil, "not a zip").unwrap();
         assert!(extract_zip(&evil).is_err());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), before + 1);
